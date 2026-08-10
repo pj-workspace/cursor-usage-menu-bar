@@ -678,6 +678,18 @@ struct UsageEventsPage: Sendable {
     }
 }
 
+/// 明细列表展示上下文：合并实时第 1 页与本地缓存，避免只显示旧缓存。
+struct UsageEventsListContext: Sendable {
+    let allEvents: [UsageEvent]
+    let pageEvents: [UsageEvent]
+    let totalCount: Int
+    let currentPage: Int
+    let totalPages: Int
+    let canFilterGlobally: Bool
+    let useLocalPaging: Bool
+    let isLoading: Bool
+}
+
 struct CloudAgentUsageSummary: Sendable {
     let eventCount: Int
     let totalChargedCents: Double

@@ -15,6 +15,7 @@ final class UsageViewModel: ObservableObject {
     @Published var selectedDay: Date? = nil
 
     @Published private(set) var isLoadingUsageEventsPage = false
+    @Published private(set) var isLoadingEventsHead = false
     @Published private(set) var isLoadingCharts = false
     @Published private(set) var chartLoadError: String?
 
@@ -152,8 +153,42 @@ final class UsageViewModel: ObservableObject {
 
     /// 用户手动触发同步；UI 仍只在数据变化时更新
     func refresh() async {
+        await refreshEventsHead()
         await syncFromServer(initialLoad: false)
         await awaitChartSync(initialLoad: false, force: true)
+    }
+
+    /// 打开明细 Tab 或手动刷新时：burst 拉最新第 1 页并合并进缓存。
+    func refreshEventsHead() async {
+        guard let token = KeychainService.loadToken(),
+              let startMs = dashboard.billingCycleStartMs,
+              let endMs = dashboard.billingCycleEndMs
+        else { return }
+        guard !isLoadingEventsHead else { return }
+
+        isLoadingEventsHead = true
+        defer { isLoadingEventsHead = false }
+
+        let result = await apiClient.fetchUsageEventsHead(
+            token: token,
+            startMs: startMs,
+            endMs: endMs,
+            pageSize: dashboard.usageEventsPageSize
+        )
+
+        if let page = result.page {
+            ingestFreshEventsPage(
+                events: page.events,
+                totalCount: page.totalCount,
+                startMs: startMs,
+                endMs: endMs
+            )
+            if isUsageEventsCacheStale(expectedTotal: dashboard.totalEventCount) {
+                scheduleChartSync()
+            }
+        } else if let error = result.error {
+            errorMessage = error
+        }
     }
 
     func loadUsageEventsPage(_ page: Int) async {
@@ -188,7 +223,16 @@ final class UsageViewModel: ObservableObject {
         )
 
         if let pageData = result.page {
-            dashboard = dashboard.withPagedEvents(pageData)
+            if targetPage == 1 {
+                ingestFreshEventsPage(
+                    events: pageData.events,
+                    totalCount: pageData.totalCount,
+                    startMs: startMs,
+                    endMs: endMs
+                )
+            } else {
+                dashboard = dashboard.withPagedEvents(pageData)
+            }
         } else if let error = result.error {
             errorMessage = error
         }
@@ -247,7 +291,7 @@ final class UsageViewModel: ObservableObject {
         let calendar = Calendar.current
         let fromCharts = dashboard.dailySpend.map { calendar.startOfDay(for: $0.date) }
         let fromShare = dashboard.dailyModelShare.map { calendar.startOfDay(for: $0.date) }
-        let fromEvents = (cachedUsageEvents ?? dashboard.events).compactMap { event -> Date? in
+        let fromEvents = canonicalUsageEvents.compactMap { event -> Date? in
             guard let date = event.eventDate else { return nil }
             return calendar.startOfDay(for: date)
         }
@@ -258,7 +302,7 @@ final class UsageViewModel: ObservableObject {
 
     /// 当前筛选下的事件（周期全量 or 单日）
     var filteredUsageEvents: [UsageEvent] {
-        let events = cachedUsageEvents ?? dashboard.events
+        let events = canonicalUsageEvents
         guard let selectedDay else { return events }
         let calendar = Calendar.current
         return events.filter { event in
@@ -267,11 +311,77 @@ final class UsageViewModel: ObservableObject {
         }
     }
 
+    /// 合并实时第 1 页与本地缓存，明细列表始终优先展示最新头部。
+    var canonicalUsageEvents: [UsageEvent] {
+        let fresh = dashboard.events
+        guard let cached = cachedUsageEvents, !cached.isEmpty else { return fresh }
+        return UsageAnalytics.mergeEvents(fresh: fresh, into: cached)
+    }
+
+    var usageEventsListContext: UsageEventsListContext {
+        let pageSize = dashboard.usageEventsPageSize
+        let totalCount = dashboard.totalEventCount
+
+        if isDayFilterActive {
+            let filtered = filteredUsageEvents
+            let pageData = UsageEventsPage.slice(
+                from: filtered,
+                totalCount: filtered.count,
+                page: 1,
+                pageSize: pageSize
+            )
+            return UsageEventsListContext(
+                allEvents: filtered,
+                pageEvents: pageData.events,
+                totalCount: filtered.count,
+                currentPage: 1,
+                totalPages: pageData.totalPages,
+                canFilterGlobally: !filtered.isEmpty,
+                useLocalPaging: true,
+                isLoading: isLoadingEventsHead
+            )
+        }
+
+        let merged = canonicalUsageEvents
+        let page = dashboard.usageEventsPage
+        let startIndex = (page - 1) * pageSize
+
+        if !merged.isEmpty, startIndex < merged.count {
+            let pageData = UsageEventsPage.slice(
+                from: merged,
+                totalCount: totalCount,
+                page: page,
+                pageSize: pageSize
+            )
+            return UsageEventsListContext(
+                allEvents: merged,
+                pageEvents: pageData.events,
+                totalCount: totalCount,
+                currentPage: page,
+                totalPages: pageData.totalPages,
+                canFilterGlobally: true,
+                useLocalPaging: false,
+                isLoading: isLoadingEventsHead || isLoadingUsageEventsPage
+            )
+        }
+
+        return UsageEventsListContext(
+            allEvents: merged,
+            pageEvents: dashboard.events,
+            totalCount: totalCount,
+            currentPage: dashboard.usageEventsPage,
+            totalPages: dashboard.usageEventsTotalPages,
+            canFilterGlobally: false,
+            useLocalPaging: false,
+            isLoading: isLoadingEventsHead || isLoadingUsageEventsPage
+        )
+    }
+
     /// 日筛选时的当日统计；未筛选时用「今天」
     var displayedDayStats: TodayUsageStats {
         if let selectedDay {
             return UsageAnalytics.dayStats(
-                from: cachedUsageEvents ?? dashboard.events,
+                from: canonicalUsageEvents,
                 day: selectedDay,
                 billing: dashboard.usageLimit
             )
@@ -313,14 +423,14 @@ final class UsageViewModel: ObservableObject {
     }
 
     var displayedCloudAgentUsage: CloudAgentUsageSummary {
-        if isDayFilterActive || cachedUsageEvents != nil {
+        if isDayFilterActive || !canonicalUsageEvents.isEmpty {
             return UsageAnalytics.cloudAgentUsage(from: filteredUsageEvents)
         }
         return dashboard.cloudAgentUsage
     }
 
     var isCloudAgentStatsPending: Bool {
-        !isDayFilterActive && cachedUsageEvents == nil && isLoadingCharts
+        !isDayFilterActive && canonicalUsageEvents.isEmpty && isLoadingCharts
     }
 
     func formattedSelectedDayLabel(language: ResolvedLanguage) -> String {
@@ -358,17 +468,40 @@ final class UsageViewModel: ObservableObject {
             metricsFingerprint = incoming.metricsFingerprint
             chartFingerprint = nil
             dashboard = incoming
+            ingestFreshEventsPage(
+                events: incoming.events,
+                totalCount: incoming.totalEventCount,
+                startMs: incoming.billingCycleStartMs,
+                endMs: incoming.billingCycleEndMs
+            )
             lastUpdated = Date()
             updateErrorMessage(from: incoming)
-            hydrateUsageEventsPageFromCache(page: 1)
             if isReadyForChangeNotifications {
                 scheduleChartSync()
             }
             return
         }
 
+        ingestFreshEventsPage(
+            events: incoming.events,
+            totalCount: incoming.totalEventCount,
+            startMs: incoming.billingCycleStartMs,
+            endMs: incoming.billingCycleEndMs
+        )
+
         let merged = dashboard.applyingMetrics(from: incoming)
-        guard merged.metricsFingerprint != metricsFingerprint else { return }
+        let cacheStale = isUsageEventsCacheStale(expectedTotal: merged.totalEventCount)
+        let eventCountChanged = merged.totalEventCount != dashboard.totalEventCount
+
+        if merged.metricsFingerprint == metricsFingerprint {
+            if eventCountChanged || cacheStale {
+                dashboard = merged
+                lastUpdated = Date()
+                refreshDashboardEventsPageFromCanonical()
+                scheduleChartSync()
+            }
+            return
+        }
 
         let billingCycleChanged = merged.billingCycleStartMs != dashboard.billingCycleStartMs
             || merged.billingCycleEndMs != dashboard.billingCycleEndMs
@@ -388,9 +521,8 @@ final class UsageViewModel: ObservableObject {
         lastUpdated = Date()
         updateErrorMessage(from: merged)
         notifyChange(from: previous, to: merged)
+        refreshDashboardEventsPageFromCanonical()
 
-        let eventCountChanged = merged.totalEventCount != previous.totalEventCount
-        let cacheStale = isUsageEventsCacheStale(expectedTotal: merged.totalEventCount)
         if billingCycleChanged || eventCountChanged || cacheStale || dashboard.dailySpend.isEmpty {
             scheduleChartSync()
         }
@@ -639,17 +771,42 @@ final class UsageViewModel: ObservableObject {
         )
     }
 
-    private func hydrateUsageEventsPageFromCache(page: Int) {
-        guard let startMs = dashboard.billingCycleStartMs,
-              let endMs = dashboard.billingCycleEndMs,
-              let pageData = cachedUsageEventsPage(
-                startMs: startMs,
-                endMs: endMs,
-                page: page,
-                pageSize: dashboard.usageEventsPageSize
-              )
+    private func ingestFreshEventsPage(
+        events: [UsageEvent],
+        totalCount: Int,
+        startMs: String? = nil,
+        endMs: String? = nil
+    ) {
+        guard !events.isEmpty,
+              let startMs = startMs ?? dashboard.billingCycleStartMs,
+              let endMs = endMs ?? dashboard.billingCycleEndMs
         else { return }
 
+        let existing = loadUsageEventsStore(startMs: startMs, endMs: endMs)?.events ?? []
+        let merged = UsageAnalytics.mergeEvents(fresh: events, into: existing)
+        let resolvedTotal = max(totalCount, merged.count, dashboard.totalEventCount)
+        persistUsageEventsCache(
+            events: merged,
+            totalCount: resolvedTotal,
+            startMs: startMs,
+            endMs: endMs
+        )
+        refreshDashboardEventsPageFromCanonical(resolvedTotalCount: resolvedTotal)
+    }
+
+    private func refreshDashboardEventsPageFromCanonical(resolvedTotalCount: Int? = nil) {
+        guard dashboard.billingCycleStartMs != nil else { return }
+
+        let merged = canonicalUsageEvents
+        guard !merged.isEmpty else { return }
+
+        let totalCount = resolvedTotalCount ?? max(dashboard.totalEventCount, merged.count)
+        let pageData = UsageEventsPage.slice(
+            from: merged,
+            totalCount: totalCount,
+            page: dashboard.usageEventsPage,
+            pageSize: dashboard.usageEventsPageSize
+        )
         dashboard = dashboard.withPagedEvents(pageData)
     }
 }

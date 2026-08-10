@@ -844,6 +844,27 @@ enum UsageAnalytics {
         )
     }
 
+    /// 将最新一页事件合并进缓存：同 id 以 fresh 为准，按时间新→旧排序。
+    static func mergeEvents(fresh: [UsageEvent], into cached: [UsageEvent]) -> [UsageEvent] {
+        guard !fresh.isEmpty else { return cached }
+        guard !cached.isEmpty else { return sortEventsByNewest(fresh) }
+
+        var byID: [String: UsageEvent] = Dictionary(uniqueKeysWithValues: cached.map { ($0.id, $0) })
+        for event in fresh {
+            byID[event.id] = event
+        }
+        return sortEventsByNewest(Array(byID.values))
+    }
+
+    private static func sortEventsByNewest(_ events: [UsageEvent]) -> [UsageEvent] {
+        events.sorted { lhs, rhs in
+            let left = lhs.eventDate ?? .distantPast
+            let right = rhs.eventDate ?? .distantPast
+            if left != right { return left > right }
+            return lhs.id > rhs.id
+        }
+    }
+
     static func cloudAgentUsage(from events: [UsageEvent]) -> CloudAgentUsageSummary {
         let cloudEvents = events.filter(\.isCloudAgent)
         guard !cloudEvents.isEmpty else { return .empty }

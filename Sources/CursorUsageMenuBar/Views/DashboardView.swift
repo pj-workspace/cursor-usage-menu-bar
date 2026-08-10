@@ -52,6 +52,10 @@ struct DashboardView: View {
             .frame(maxHeight: 680)
         }
         .frame(width: PanelStyle.dashboardWidth)
+        .onChange(of: viewModel.selectedTab) { _, tab in
+            guard tab == .events else { return }
+            Task { await viewModel.refreshEventsHead() }
+        }
     }
 
     private var header: some View {
@@ -389,24 +393,19 @@ struct DashboardView: View {
     }
 
     private var usageEventsList: some View {
-        let useLocal = viewModel.isDayFilterActive || viewModel.cachedUsageEvents != nil
-        let localEvents = viewModel.filteredUsageEvents
+        let context = viewModel.usageEventsListContext
         return UsageEventListView(
-            cachedEvents: useLocal ? localEvents : viewModel.cachedUsageEvents,
+            cachedEvents: context.canFilterGlobally ? context.allEvents : nil,
             availableModels: viewModel.availableUsageEventModels,
-            events: useLocal
-                ? Array(localEvents.prefix(viewModel.dashboard.usageEventsPageSize))
-                : viewModel.dashboard.events,
-            totalCount: useLocal ? localEvents.count : viewModel.dashboard.totalEventCount,
-            currentPage: useLocal ? 1 : viewModel.dashboard.usageEventsPage,
-            totalPages: useLocal
-                ? max(1, Int(ceil(Double(localEvents.count) / Double(max(1, viewModel.dashboard.usageEventsPageSize)))))
-                : viewModel.dashboard.usageEventsTotalPages,
+            events: context.pageEvents,
+            totalCount: context.totalCount,
+            currentPage: context.currentPage,
+            totalPages: context.totalPages,
             pageSize: viewModel.dashboard.usageEventsPageSize,
-            isLoading: viewModel.isLoadingUsageEventsPage && !useLocal,
-            forceLocalPaging: useLocal,
+            isLoading: context.isLoading,
+            forceLocalPaging: context.useLocalPaging,
             onPageChange: { page in
-                guard !useLocal else { return }
+                guard !context.useLocalPaging else { return }
                 Task { await viewModel.loadUsageEventsPage(page) }
             }
         )
@@ -521,7 +520,7 @@ struct DashboardView: View {
             Spacer()
             Button(l10n.t(.refresh)) { Task { await viewModel.refresh() } }
                 .controlSize(.small)
-                .disabled(viewModel.isInitialLoading || viewModel.isLoadingCharts)
+                .disabled(viewModel.isInitialLoading)
             Button(l10n.t(.settings)) { showSettings = true }
                 .controlSize(.small)
             Button(l10n.t(.quitApp)) { AppLifecycle.quit() }
