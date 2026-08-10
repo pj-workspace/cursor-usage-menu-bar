@@ -128,6 +128,35 @@ struct CursorAPIClient: Sendable {
         }
     }
 
+    /// 用户打开明细或需要最新头部时：burst 拉第 1 页，跳过节流等待。
+    func fetchUsageEventsHead(
+        token: String,
+        startMs: String,
+        endMs: String,
+        pageSize: Int = defaultEventsPageSize
+    ) async -> (page: UsageEventsPage?, error: String?) {
+        do {
+            let result = try await RequestPacer.shared.withBurst {
+                try await requestUsageEventsPage(
+                    token: token,
+                    startMs: startMs,
+                    endMs: endMs,
+                    page: 1,
+                    pageSize: pageSize
+                )
+            }
+            return (result, nil)
+        } catch {
+            let language = LocalizationManager.resolvedLanguage()
+            let prefix = String(
+                format: L10n.string(.usageEventsError, language: language),
+                locale: language.locale,
+                error.localizedDescription
+            )
+            return (nil, prefix)
+        }
+    }
+
     func fetchAllBillingCycleEvents(
         token: String,
         startMs: String,
