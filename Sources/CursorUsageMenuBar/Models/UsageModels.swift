@@ -241,18 +241,20 @@ struct UsageEvent: Codable, Sendable, Identifiable {
         let totalCents: Double?
     }
 
-    var id: String {
+    /// 稳定身份：不含金额/Token。进行中请求的 chargedCents 会变，若写入 id 会导致每次轮询都当成新事件。
+    var identityKey: String {
         [
             timestamp,
             model,
             kind,
             cloudAgentId,
             conversationId,
-            chargedCents.map { String($0) },
         ]
         .compactMap { $0 }
         .joined(separator: "|")
     }
+
+    var id: String { identityKey }
 
     var eventDate: Date? {
         guard let timestamp, let milliseconds = Double(timestamp) else { return nil }

@@ -22,12 +22,13 @@ final class UsageViewModel: ObservableObject {
     @Published var changeBanner: UsageChangeAlert?
 
     private let apiClient = CursorAPIClient()
+    private let liveHeadSync = UsageLiveHeadSync()
+    private let eventsCache = UsageEventsMemoryCache()
     private var backgroundSyncTask: Task<Void, Never>?
     private var chartSyncTask: Task<Void, Never>?
     private var metricsFingerprint: Int?
     private var chartFingerprint: Int?
     private var isReadyForChangeNotifications = false
-    private var memoryUsageEventsCache: (key: String, store: UsageEventsCache.Store)?
     private var languageObserver: AnyCancellable?
 
     init() {
@@ -44,6 +45,7 @@ final class UsageViewModel: ObservableObject {
     deinit {
         backgroundSyncTask?.cancel()
         chartSyncTask?.cancel()
+        // liveHeadSync.cancel() is MainActor; deinit cannot hop — tasks cancel via weak self loops.
     }
 
     var summary: UsageSummary? { dashboard.summary }
@@ -74,7 +76,7 @@ final class UsageViewModel: ObservableObject {
         let cycle = dashboard.usageLimit?.cyclePercentUsed
             ?? summary?.billingPlan?.totalPercentUsed
             ?? dashboard.periodUsage?.planUsage?.totalPercentUsed
-        let today = dashboard.todayStats.dailyPercent
+        let today = displayedDayStats.dailyPercent
 
         if let cycle, let today, today > 0 {
             return "\(formatMenuPercent(cycle))% · \(formatMenuPercent(today))%"
@@ -122,8 +124,7 @@ final class UsageViewModel: ObservableObject {
             chartFingerprint = nil
             isReadyForChangeNotifications = false
             changeBanner = nil
-            memoryUsageEventsCache = nil
-            UsageEventsCache.clearAll()
+            eventsCache.clearAll()
             startBackgroundSync()
         } catch {
             errorMessage = error.localizedDescription
@@ -142,8 +143,8 @@ final class UsageViewModel: ObservableObject {
             chartFingerprint = nil
             isReadyForChangeNotifications = false
             changeBanner = nil
-            memoryUsageEventsCache = nil
-            UsageEventsCache.clearAll()
+            eventsCache.clearAll()
+            liveHeadSync.cancel()
             backgroundSyncTask?.cancel()
             chartSyncTask?.cancel()
         } catch {
@@ -151,10 +152,26 @@ final class UsageViewModel: ObservableObject {
         }
     }
 
+    /// 菜单栏面板打开/关闭：打开时每 3s 拉明细头、每 8s 拉指标。
+    func setPanelVisible(_ visible: Bool) {
+        liveHeadSync.setPanelVisible(
+            visible,
+            onHeadTick: { [weak self] in
+                await self?.refreshEventsHead()
+            },
+            onMetricsTick: { [weak self] in
+                await self?.syncFromServer(initialLoad: false, paced: false)
+            }
+        )
+        if visible {
+            Task { await refreshEventsHead() }
+        }
+    }
+
     /// 用户手动触发同步；UI 仍只在数据变化时更新
     func refresh() async {
         await refreshEventsHead()
-        await syncFromServer(initialLoad: false)
+        await syncFromServer(initialLoad: false, paced: false)
         await awaitChartSync(initialLoad: false, force: true)
     }
 
@@ -199,7 +216,7 @@ final class UsageViewModel: ObservableObject {
         let targetPage = max(1, min(page, dashboard.usageEventsTotalPages))
         guard targetPage != dashboard.usageEventsPage, !isLoadingUsageEventsPage else { return }
 
-        if let pageData = cachedUsageEventsPage(
+        if let pageData = eventsCache.page(
             startMs: startMs,
             endMs: endMs,
             page: targetPage,
@@ -244,14 +261,24 @@ final class UsageViewModel: ObservableObject {
 
         backgroundSyncTask = Task { [weak self] in
             guard let self else { return }
-            await self.syncFromServer(initialLoad: self.dashboard.summary == nil)
+            await self.syncFromServer(initialLoad: self.dashboard.summary == nil, paced: false)
             await self.awaitChartSync(initialLoad: true, force: false)
             self.isReadyForChangeNotifications = true
 
             while !Task.isCancelled {
-                await RequestPacer.shared.sleepUntilNextCycle()
+                if self.liveHeadSync.panelVisible {
+                    // 面板打开时由 live 轮询负责头/指标；后台只补全量图表
+                    try? await Task.sleep(nanoseconds: UsageLiveHeadSync.headPollIntervalNanoseconds)
+                    guard !Task.isCancelled else { break }
+                    if self.dashboard.dailySpend.isEmpty
+                        || self.isUsageEventsCacheStale(expectedTotal: self.dashboard.totalEventCount) {
+                        await self.awaitChartSync(initialLoad: false, force: false)
+                    }
+                    continue
+                }
+
+                await self.syncFromServer(initialLoad: false, paced: true)
                 guard !Task.isCancelled else { break }
-                await self.syncFromServer(initialLoad: false)
                 if self.dashboard.dailySpend.isEmpty
                     || self.isUsageEventsCacheStale(expectedTotal: self.dashboard.totalEventCount) {
                     await self.awaitChartSync(initialLoad: false, force: false)
@@ -271,7 +298,7 @@ final class UsageViewModel: ObservableObject {
 
         do {
             try await apiClient.revokeAuthSession(token: token, sessionId: session.sessionId)
-            await syncFromServer(initialLoad: false)
+            await syncFromServer(initialLoad: false, paced: false)
         } catch {
             let language = LocalizationManager.shared.resolved
             errorMessage = (error as? CursorAPIError)?.message(language: language) ?? error.localizedDescription
@@ -377,12 +404,19 @@ final class UsageViewModel: ObservableObject {
         )
     }
 
-    /// 日筛选时的当日统计；未筛选时用「今天」
+    /// 「今日」与日筛选统一从合并后的事件即时计算。
+    /// 勿用 `dashboard.todayStats`：它只在全量图表同步后写入，live 拉头时不会更新。
     var displayedDayStats: TodayUsageStats {
         if let selectedDay {
             return UsageAnalytics.dayStats(
                 from: canonicalUsageEvents,
                 day: selectedDay,
+                billing: dashboard.usageLimit
+            )
+        }
+        if !canonicalUsageEvents.isEmpty {
+            return UsageAnalytics.todayStats(
+                from: canonicalUsageEvents,
                 billing: dashboard.usageLimit
             )
         }
@@ -442,7 +476,7 @@ final class UsageViewModel: ObservableObject {
         )
     }
 
-    private func syncFromServer(initialLoad: Bool) async {
+    private func syncFromServer(initialLoad: Bool, paced: Bool) async {
         guard let token = KeychainService.loadToken() else {
             hasToken = false
             errorMessage = CursorAPIError.missingToken.message(
@@ -455,7 +489,16 @@ final class UsageViewModel: ObservableObject {
             isInitialLoading = true
         }
 
-        let snapshot = await apiClient.fetchDashboardData(token: token)
+        let snapshot: DashboardSnapshot
+        if paced {
+            snapshot = await RequestPacer.shared.withSyncWave {
+                await apiClient.fetchDashboardData(token: token)
+            }
+        } else {
+            snapshot = await RequestPacer.shared.withBurst {
+                await apiClient.fetchDashboardData(token: token)
+            }
+        }
         applyMetricsIfChanged(snapshot, initialLoad: initialLoad)
 
         if initialLoad {
@@ -509,10 +552,7 @@ final class UsageViewModel: ObservableObject {
         if billingCycleChanged,
            let oldStart = dashboard.billingCycleStartMs,
            let oldEnd = dashboard.billingCycleEndMs {
-            UsageEventsCache.clear(startMs: oldStart, endMs: oldEnd)
-            if memoryUsageEventsCache?.key == usageEventsCacheKey(startMs: oldStart, endMs: oldEnd) {
-                memoryUsageEventsCache = nil
-            }
+            eventsCache.clear(startMs: oldStart, endMs: oldEnd)
         }
 
         let previous = dashboard
@@ -603,7 +643,7 @@ final class UsageViewModel: ObservableObject {
         let updated = dashboard.withChartData(from: result.events)
         if !force, updated.chartFingerprint == chartFingerprint { return }
 
-        persistUsageEventsCache(
+        eventsCache.save(
             events: result.events,
             totalCount: result.totalCount,
             startMs: startMs,
@@ -677,7 +717,7 @@ final class UsageViewModel: ObservableObject {
     var cachedUsageEvents: [UsageEvent]? {
         guard let startMs = dashboard.billingCycleStartMs,
               let endMs = dashboard.billingCycleEndMs,
-              let store = loadUsageEventsStore(startMs: startMs, endMs: endMs),
+              let store = eventsCache.load(startMs: startMs, endMs: endMs),
               !store.events.isEmpty
         else { return nil }
         return store.events
@@ -694,80 +734,11 @@ final class UsageViewModel: ObservableObject {
         return date.formatted(date: .abbreviated, time: .omitted)
     }
 
-    private func usageEventsCacheKey(startMs: String, endMs: String) -> String {
-        "\(startMs)|\(endMs)"
-    }
-
-    private func loadUsageEventsStore(startMs: String, endMs: String) -> UsageEventsCache.Store? {
-        let key = usageEventsCacheKey(startMs: startMs, endMs: endMs)
-        if let memoryUsageEventsCache, memoryUsageEventsCache.key == key {
-            return memoryUsageEventsCache.store
-        }
-        guard let store = UsageEventsCache.load(startMs: startMs, endMs: endMs) else { return nil }
-        memoryUsageEventsCache = (key, store)
-        return store
-    }
-
-    private func persistUsageEventsCache(
-        events: [UsageEvent],
-        totalCount: Int,
-        startMs: String,
-        endMs: String
-    ) {
-        UsageEventsCache.save(events: events, totalCount: totalCount, startMs: startMs, endMs: endMs)
-        memoryUsageEventsCache = (
-            usageEventsCacheKey(startMs: startMs, endMs: endMs),
-            UsageEventsCache.Store(
-                billingCycleStartMs: startMs,
-                billingCycleEndMs: endMs,
-                totalCount: totalCount,
-                fetchedAt: Date(),
-                events: events
-            )
-        )
-    }
-
-    private func invalidateUsageEventsCache(startMs: String, endMs: String) {
-        UsageEventsCache.clear(startMs: startMs, endMs: endMs)
-        if memoryUsageEventsCache?.key == usageEventsCacheKey(startMs: startMs, endMs: endMs) {
-            memoryUsageEventsCache = nil
-        }
-    }
-
     private func isUsageEventsCacheStale(expectedTotal: Int) -> Bool {
-        guard let startMs = dashboard.billingCycleStartMs,
-              let endMs = dashboard.billingCycleEndMs,
-              let store = loadUsageEventsStore(startMs: startMs, endMs: endMs)
-        else { return true }
-        return store.events.count < expectedTotal
-    }
-
-    private func cachedUsageEventsPage(
-        startMs: String,
-        endMs: String,
-        page: Int,
-        pageSize: Int
-    ) -> UsageEventsPage? {
-        guard UsageEventsCache.canServePage(
-            startMs: startMs,
-            endMs: endMs,
-            page: page,
-            pageSize: pageSize
-        ) else { return nil }
-
-        if let store = loadUsageEventsStore(startMs: startMs, endMs: endMs) {
-            return UsageEventsPage.slice(
-                from: store.events,
-                totalCount: store.totalCount,
-                page: page,
-                pageSize: pageSize
-            )
-        }
-        return UsageEventsCache.page(
-            startMs: startMs,
-            endMs: endMs,
-            page: page,
-            pageSize: pageSize
+        eventsCache.isStale(
+            startMs: dashboard.billingCycleStartMs,
+            endMs: dashboard.billingCycleEndMs,
+            expectedTotal: expectedTotal
         )
     }
 
@@ -782,10 +753,10 @@ final class UsageViewModel: ObservableObject {
               let endMs = endMs ?? dashboard.billingCycleEndMs
         else { return }
 
-        let existing = loadUsageEventsStore(startMs: startMs, endMs: endMs)?.events ?? []
+        let existing = eventsCache.load(startMs: startMs, endMs: endMs)?.events ?? []
         let merged = UsageAnalytics.mergeEvents(fresh: events, into: existing)
         let resolvedTotal = max(totalCount, merged.count, dashboard.totalEventCount)
-        persistUsageEventsCache(
+        eventsCache.save(
             events: merged,
             totalCount: resolvedTotal,
             startMs: startMs,

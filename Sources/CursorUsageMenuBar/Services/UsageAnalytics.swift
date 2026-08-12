@@ -77,7 +77,9 @@ enum UsageAnalytics {
         return explicitSpend
     }
 
-    /// Auto 池花费：接口常不再返回 bonusSpend；优先 aggregated 第一方汇总，其次 total − API 已用
+    /// Auto 池花费：优先 aggregated 第一方模型汇总。
+    /// 注意：`bonusSpend` 常是 period.totalSpend − includedSpend（超额/bonus 口径），
+    /// **不是** Auto+Composer 池花费，不能优先采用（否则会显示成 ~$253 这种偏小值）。
     static func resolveAutoSpendCents(
         summary: UsageSummary?,
         period: PeriodUsageResponse?,
@@ -87,13 +89,6 @@ enum UsageAnalytics {
     ) -> Double? {
         let periodPlan = period?.planUsage
 
-        if let bonusSpend = periodPlan?.bonusSpend, bonusSpend > 0 {
-            return bonusSpend
-        }
-        if let autoSpend = periodPlan?.autoSpend, autoSpend > 0 {
-            return autoSpend
-        }
-
         if let fromAggregated = poolSpendCents(
             from: aggregated,
             autoBucketModels: autoBucketModels,
@@ -102,12 +97,21 @@ enum UsageAnalytics {
             return fromAggregated
         }
 
-        let totalSpend = periodPlan?.totalSpend
-            ?? aggregated?.totalCostCents
+        if let autoSpend = periodPlan?.autoSpend, autoSpend > 0 {
+            return autoSpend
+        }
+
+        let totalSpend = aggregated?.totalCostCents
+            ?? periodPlan?.totalSpend
             ?? summary?.billingPlan?.used
         if let totalSpend, let apiUsedCents, totalSpend >= apiUsedCents {
             let derived = totalSpend - apiUsedCents
             if derived > 0 { return derived }
+        }
+
+        // 仅作最后兜底；多数账号此字段含义已不是 Auto 池
+        if let bonusSpend = periodPlan?.bonusSpend, bonusSpend > 0 {
+            return bonusSpend
         }
 
         return nil
@@ -844,16 +848,89 @@ enum UsageAnalytics {
         )
     }
 
-    /// 将最新一页事件合并进缓存：同 id 以 fresh 为准，按时间新→旧排序。
+    /// 将最新一页合并进缓存。
+    /// - 新鲜第 1 页覆盖其时间窗（避免轮询把已从服务端消失的中间快照堆成「飞涨」）
+    /// - 同 identity 保留 Token/金额更大的版本
+    /// - 折叠同对话+模型下被更大快照取代的进行中中间态
     static func mergeEvents(fresh: [UsageEvent], into cached: [UsageEvent]) -> [UsageEvent] {
-        guard !fresh.isEmpty else { return cached }
-        guard !cached.isEmpty else { return sortEventsByNewest(fresh) }
-
-        var byID: [String: UsageEvent] = Dictionary(uniqueKeysWithValues: cached.map { ($0.id, $0) })
-        for event in fresh {
-            byID[event.id] = event
+        guard !fresh.isEmpty else {
+            return sortEventsByNewest(collapseSupersededSnapshots(cached))
         }
-        return sortEventsByNewest(Array(byID.values))
+
+        let freshDeduped = dedupeByIdentity(fresh)
+        guard !cached.isEmpty else {
+            return sortEventsByNewest(collapseSupersededSnapshots(freshDeduped))
+        }
+
+        let freshOldest = freshDeduped.compactMap(\.eventDate).min() ?? .distantPast
+        // 第 1 页是该时间窗内的权威数据：丢掉窗内旧缓存，再写入 fresh
+        let retainedOlder = cached.filter { ($0.eventDate ?? .distantPast) < freshOldest }
+        let merged = dedupeByIdentity(retainedOlder + freshDeduped)
+        return sortEventsByNewest(collapseSupersededSnapshots(merged))
+    }
+
+    private static func dedupeByIdentity(_ events: [UsageEvent]) -> [UsageEvent] {
+        var byKey: [String: UsageEvent] = [:]
+        for event in events {
+            let key = event.identityKey
+            if let existing = byKey[key] {
+                byKey[key] = preferredEvent(event, existing)
+            } else {
+                byKey[key] = event
+            }
+        }
+        return Array(byKey.values)
+    }
+
+    private static func preferredEvent(_ a: UsageEvent, _ b: UsageEvent) -> UsageEvent {
+        if a.totalTokens != b.totalTokens {
+            return a.totalTokens > b.totalTokens ? a : b
+        }
+        let aCents = a.chargedCents ?? -1
+        let bCents = b.chargedCents ?? -1
+        if aCents != bCents {
+            return aCents > bCents ? a : b
+        }
+        return a
+    }
+
+    /// 同一 conversation + model 下，短时间内 Token 明显增长的前序事件视为进行中快照并丢弃。
+    /// 正常连续 tool 调用（Token 接近）不会被折叠。
+    static func collapseSupersededSnapshots(_ events: [UsageEvent]) -> [UsageEvent] {
+        guard events.count > 1 else { return events }
+
+        let grouped = Dictionary(grouping: events) { event in
+            [
+                event.conversationId ?? "",
+                event.model ?? "",
+                event.cloudAgentId ?? "",
+            ].joined(separator: "|")
+        }
+
+        var survivors: [UsageEvent] = []
+        survivors.reserveCapacity(events.count)
+
+        for (_, group) in grouped {
+            let ordered = group.sorted {
+                ($0.eventDate ?? .distantPast) < ($1.eventDate ?? .distantPast)
+            }
+            var kept: [UsageEvent] = []
+            for event in ordered {
+                kept.removeAll { isSupersededSnapshot($0, by: event) }
+                kept.append(event)
+            }
+            survivors.append(contentsOf: kept)
+        }
+        return survivors
+    }
+
+    private static func isSupersededSnapshot(_ previous: UsageEvent, by next: UsageEvent) -> Bool {
+        guard let previousDate = previous.eventDate, let nextDate = next.eventDate else { return false }
+        let delta = nextDate.timeIntervalSince(previousDate)
+        guard delta > 0, delta <= 120 else { return false }
+        guard previous.totalTokens > 0, next.totalTokens > previous.totalTokens else { return false }
+        let growth = Double(next.totalTokens) / Double(previous.totalTokens)
+        return growth >= 1.15
     }
 
     private static func sortEventsByNewest(_ events: [UsageEvent]) -> [UsageEvent] {
@@ -861,7 +938,7 @@ enum UsageAnalytics {
             let left = lhs.eventDate ?? .distantPast
             let right = rhs.eventDate ?? .distantPast
             if left != right { return left > right }
-            return lhs.id > rhs.id
+            return lhs.identityKey > rhs.identityKey
         }
     }
 
