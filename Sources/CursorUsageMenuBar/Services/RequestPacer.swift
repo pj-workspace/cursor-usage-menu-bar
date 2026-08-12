@@ -1,14 +1,19 @@
 import Foundation
 
-/// 在每次 API 请求前随机等待 10–20 秒，降低固定节奏触发风控的概率。
-/// 同一操作内的连续分页（如图表全量拉取）可进入 burst 模式，页与页之间不再等待。
+/// API 节奏控制：轮次之间拉开间隔；**同一次同步波次内**不再逐请求等待。
+///
+/// 历史问题：并发 `async let` 会串行排队在 actor 上，每个请求各睡 10–20s，
+/// 导致一轮同步拖到一分钟以上。现改为「波次前等一次，波次内 burst」。
 actor RequestPacer {
     static let shared = RequestPacer()
 
-    private let minSeconds = 10.0
-    private let maxSeconds = 20.0
+    /// 后台整轮指标同步的间隔（秒）
+    private let cycleMinSeconds = 5.0
+    private let cycleMaxSeconds = 8.0
+
     private var skipNextWait = true
     private var burstCount = 0
+    private var waveActive = false
 
     func beginBurst() {
         burstCount += 1
@@ -24,23 +29,44 @@ actor RequestPacer {
         return try await operation()
     }
 
+    /// 一整轮 dashboard 同步：先按轮次间隔等待（或跳过首次），波次内所有请求免等待。
+    func withSyncWave<T>(_ operation: () async throws -> T) async rethrows -> T {
+        await waitForNextWaveGate()
+        waveActive = true
+        defer { waveActive = false }
+        return try await operation()
+    }
+
     func waitBeforeRequest() async {
-        if burstCount > 0 { return }
+        if burstCount > 0 || waveActive { return }
         if skipNextWait {
             skipNextWait = false
             return
         }
-        let seconds = nextDelaySeconds()
-        let nanoseconds = UInt64(seconds * 1_000_000_000)
-        try? await Task.sleep(nanoseconds: nanoseconds)
+        await sleep(seconds: nextCycleDelaySeconds())
     }
 
     func nextDelaySeconds() -> Double {
-        Double.random(in: minSeconds...maxSeconds)
+        nextCycleDelaySeconds()
     }
 
     func sleepUntilNextCycle() async {
-        let seconds = nextDelaySeconds()
+        await sleep(seconds: nextCycleDelaySeconds())
+    }
+
+    private func waitForNextWaveGate() async {
+        if skipNextWait {
+            skipNextWait = false
+            return
+        }
+        await sleep(seconds: nextCycleDelaySeconds())
+    }
+
+    private func nextCycleDelaySeconds() -> Double {
+        Double.random(in: cycleMinSeconds...cycleMaxSeconds)
+    }
+
+    private func sleep(seconds: Double) async {
         let nanoseconds = UInt64(seconds * 1_000_000_000)
         try? await Task.sleep(nanoseconds: nanoseconds)
     }

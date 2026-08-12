@@ -13,5 +13,7 @@ struct MenuContentView: View {
             }
         }
         .fixedSize(horizontal: true, vertical: true)
+        .onAppear { viewModel.setPanelVisible(true) }
+        .onDisappear { viewModel.setPanelVisible(false) }
     }
 }
