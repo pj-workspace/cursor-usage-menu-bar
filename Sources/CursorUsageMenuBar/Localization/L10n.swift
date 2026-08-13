@@ -490,7 +490,7 @@ enum L10n {
         .cacheWriteShort: "Write",
 
         .poolFirstPartyLabel: "First-party pool (Auto + Composer)",
-        .poolFirstPartySummary: "Auto, Composer 2.5, Grok 4.5 use this pool with more generous included allowance.",
+        .poolFirstPartySummary: "Auto, Composer 2.5, Grok 4.5, and Grok 4.6 use this pool with more generous included allowance.",
         .poolApiLabel: "API pool (public API pricing)",
         .poolApiSummary: "Manually selected third-party models bill from the API allowance at listed rates.",
         .rateInput: "Input",
@@ -735,7 +735,7 @@ enum L10n {
         .cacheWriteShort: "写",
 
         .poolFirstPartyLabel: "第一方模型池 (Auto + Composer)",
-        .poolFirstPartySummary: "Auto、Composer 2.5、Grok 4.5 使用此池，套餐内含额度更充裕。",
+        .poolFirstPartySummary: "Auto、Composer 2.5、Grok 4.5、Grok 4.6 使用此池，套餐内含额度更充裕。",
         .poolApiLabel: "API 池（按模型公开 API 价）",
         .poolApiSummary: "手动选择第三方模型时，按下方单价从 API 额度池扣费。",
         .rateInput: "输入",

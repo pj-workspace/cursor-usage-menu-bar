@@ -23,25 +23,14 @@ final class UsageEventsMemoryCache {
             return memory.store
         }
         guard let store = UsageEventsCache.load(startMs: startMs, endMs: endMs) else { return nil }
-
-        // 清理历史 live 轮询堆出来的进行中中间快照
         let normalizedEvents = UsageAnalytics.mergeEvents(fresh: store.events, into: [])
-        let removed = store.events.count - normalizedEvents.count
         let normalized = UsageEventsCache.Store(
             billingCycleStartMs: store.billingCycleStartMs,
             billingCycleEndMs: store.billingCycleEndMs,
-            totalCount: max(store.totalCount - max(0, removed), normalizedEvents.count),
+            totalCount: max(store.totalCount, normalizedEvents.count),
             fetchedAt: store.fetchedAt,
             events: normalizedEvents
         )
-        if removed > 0 {
-            UsageEventsCache.save(
-                events: normalized.events,
-                totalCount: normalized.totalCount,
-                startMs: startMs,
-                endMs: endMs
-            )
-        }
         memory = (cacheKey, normalized)
         return normalized
     }
