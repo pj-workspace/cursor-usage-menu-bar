@@ -866,31 +866,51 @@ struct DashboardSnapshot: Sendable {
         )
     }
 
-    /// 后台同步时合并新指标，保留用户当前正在看的明细页
+    /// 后台同步时合并新指标，保留用户当前正在看的明细页。
+    /// aggregated 短暂失败时沿用上一轮，避免周期花费从 ~$766 掉回 period 的 ~$653。
     func applyingMetrics(from incoming: DashboardSnapshot) -> DashboardSnapshot {
-        DashboardSnapshot(
-            summary: incoming.summary,
-            periodUsage: incoming.periodUsage,
-            aggregatedUsage: incoming.aggregatedUsage,
-            userProfile: incoming.userProfile,
-            authMe: incoming.authMe,
-            activeSessions: incoming.activeSessions,
+        let summary = incoming.summary ?? summary
+        let periodUsage = incoming.periodUsage ?? periodUsage
+        let aggregatedUsage = incoming.aggregatedUsage ?? aggregatedUsage
+        let usageLimit = UsageAnalytics.resolveBillingBaseline(
+            summary: summary,
+            period: periodUsage,
+            aggregated: aggregatedUsage,
+            previousCostCents: displayTotalCostCents
+        )
+        let usagePools = UsageAnalytics.resolveUsagePools(
+            summary: summary,
+            period: periodUsage,
+            aggregated: aggregatedUsage
+        )
+
+        return DashboardSnapshot(
+            summary: summary,
+            periodUsage: periodUsage,
+            aggregatedUsage: aggregatedUsage,
+            userProfile: incoming.userProfile ?? userProfile,
+            authMe: incoming.authMe ?? authMe,
+            activeSessions: incoming.activeSessions.isEmpty ? activeSessions : incoming.activeSessions,
             events: events,
             totalEventCount: incoming.totalEventCount,
-            usageLimit: incoming.usageLimit,
-            usagePools: incoming.usagePools,
+            usageLimit: usageLimit,
+            usagePools: usagePools,
             dailySpend: dailySpend,
             quotaCurves: quotaCurves,
             modelBreakdown: modelBreakdown,
             dailyModelShare: dailyModelShare,
             cumulativeModelSpend: cumulativeModelSpend,
-            spendSummary: incoming.spendSummary,
-            spendingBreakdown: incoming.spendingBreakdown,
+            spendSummary: UsageAnalytics.spendSummary(from: periodUsage, aggregated: aggregatedUsage),
+            spendingBreakdown: UsageAnalytics.spendingBreakdown(
+                from: periodUsage,
+                summary: summary,
+                aggregated: aggregatedUsage
+            ),
             todayStats: todayStats,
             cloudAgentUsage: cloudAgentUsage,
             partialErrors: incoming.partialErrors,
-            billingCycleStartMs: incoming.billingCycleStartMs,
-            billingCycleEndMs: incoming.billingCycleEndMs,
+            billingCycleStartMs: incoming.billingCycleStartMs ?? billingCycleStartMs,
+            billingCycleEndMs: incoming.billingCycleEndMs ?? billingCycleEndMs,
             usageEventsPage: usageEventsPage,
             usageEventsPageSize: usageEventsPageSize
         )

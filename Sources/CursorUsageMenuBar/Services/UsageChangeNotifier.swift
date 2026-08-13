@@ -31,14 +31,29 @@ enum UsageChangeNotifier {
 
         let oldCost = previous.displayTotalCostCents
         let newCost = updated.displayTotalCostCents
-        if let newCost, oldCost != newCost {
-            let oldText = oldCost.map { String(format: "$%.2f", $0 / 100) } ?? "—"
+        if let newCost, let oldCost {
+            // 忽略「假回落」：常见于 period($653) ↔ aggregated($766) 抖动
+            let regression = newCost + 50 < oldCost
+            let meaningfulIncrease = newCost > oldCost + 0.5
+            if meaningfulIncrease || (!regression && abs(newCost - oldCost) > 0.5) {
+                let oldText = String(format: "$%.2f", oldCost / 100)
+                let newText = String(format: "$%.2f", newCost / 100)
+                parts.append(
+                    String(
+                        format: L10n.string(.changeSpend, language: language),
+                        locale: language.locale,
+                        oldText,
+                        newText
+                    )
+                )
+            }
+        } else if let newCost, oldCost == nil {
             let newText = String(format: "$%.2f", newCost / 100)
             parts.append(
                 String(
                     format: L10n.string(.changeSpend, language: language),
                     locale: language.locale,
-                    oldText,
+                    "—",
                     newText
                 )
             )
